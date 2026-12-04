@@ -106,6 +106,7 @@ void kernel_main() {
     // matmul never reduces the N-OOB hidden columns, so the `up` read can skip
     // zero-filling them. Derived identically to the reader's down_k_tail_skip.
     constexpr bool down_k_tail_skip = get_compile_time_arg_val(24) != 0;
+    static_assert(down_k_tail_skip, "down K-loop must hold fewer than one block of padding (see the program factory)");
 
     constexpr uint32_t d_out_subblock_num_tiles = d_out_subblock_h * d_out_subblock_w;
     // Full compile-time M-subblock count of cb_out (the down matmul copies the
@@ -214,7 +215,7 @@ void kernel_main() {
                             const uint32_t row = kb * in0_block_w_gu + k;
                             const uint32_t col = my_nt_gu * per_core_N_gu + n;
                             if (col < N_gate_tiles_full) {
-                                const uint32_t tile_idx = row * N_gate_tiles_full + col;
+                                const uint32_t tile_idx = row * W_GU_ROW_STRIDE + W_GU_COL_OFFSET + col;
                                 noc_up.async_read(
                                     up_acc, CoreLocalMem<uint32_t>(l1_w_up), up_tile_bytes, {.page_id = tile_idx}, {});
                             } else {

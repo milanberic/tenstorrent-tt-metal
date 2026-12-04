@@ -24,6 +24,7 @@ file(
     kernels/*.cpp
     kernels/*.hpp
     all_to_all_combine/device/kernels/*.cpp
+    all_to_all_combine/device/kernels/*.hpp
     all_to_all_dispatch/device/kernels/*.cpp
     reduce_to_root/device/kernels/*.cpp
 )
@@ -87,6 +88,8 @@ target_sources(
             all_to_all_combine/all_to_all_combine.hpp
             all_to_all_combine/all_to_all_combine_nanobind.hpp
             all_to_all_combine/device/all_to_all_combine_device_operation.hpp
+            all_to_all_combine/all_to_all_combine_untilize.hpp
+            all_to_all_combine/device/all_to_all_combine_untilize_device_operation.hpp
             # all_to_all_dispatch/
             all_to_all_dispatch/all_to_all_dispatch.hpp
             all_to_all_dispatch/all_to_all_dispatch_nanobind.hpp

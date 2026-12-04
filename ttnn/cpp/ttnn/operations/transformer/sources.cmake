@@ -36,6 +36,15 @@ set(TTNN_OP_TRANSFORMER_SRCS
     chunk_gated_delta_rule/device/chunk_gdn_phased.cpp
     chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
     chunk_gated_delta_rule/chunk_gated_delta_rule.cpp
+    gdn_decode/device/gdn_decode_device_operation.cpp
+    gdn_decode/device/gdn_decode_program_factory.cpp
+    gdn_decode/gdn_decode.cpp
+    gdn_conv_decode/device/gdn_conv_decode_device_operation.cpp
+    gdn_conv_decode/device/gdn_conv_decode_program_factory.cpp
+    gdn_conv_decode/gdn_conv_decode.cpp
+    gdn_rms_norm_gated/device/gdn_rms_norm_gated_device_operation.cpp
+    gdn_rms_norm_gated/device/gdn_rms_norm_gated_program_factory.cpp
+    gdn_rms_norm_gated/gdn_rms_norm_gated.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from
@@ -51,5 +60,8 @@ set(TTNN_OP_TRANSFORMER_NANOBIND_SRCS
     split_query_key_value_and_split_heads/split_query_key_value_and_split_heads_nanobind.cpp
     gated_delta_attn/gated_delta_attn_nanobind.cpp
     chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
+    gdn_decode/gdn_decode_nanobind.cpp
+    gdn_conv_decode/gdn_conv_decode_nanobind.cpp
+    gdn_rms_norm_gated/gdn_rms_norm_gated_nanobind.cpp
     transformer_nanobind.cpp
 )

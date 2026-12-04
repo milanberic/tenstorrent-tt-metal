@@ -12,9 +12,16 @@ import math
 import torch
 import ttnn
 
+# Off under TT_METAL_SIMULATOR: ttsim does not model packer L1 accumulation.
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+
 # Wormhole tile size
 _TILE_H = 32
 _TILE_W = 32
+
+# Epsilon of the q/k l2 norm: |x| = sqrt(x . x + L2_NORM_EPS). The fused ttnn.transformer.gdn_decode takes it as its
+# eps argument, so the fused and unfused decode share this one value.
+L2_NORM_EPS = 1e-6
 
 # Cached identity matrices for forward substitution
 _EYE_CACHE = {}
@@ -225,7 +232,7 @@ def _get_matmul_program_config(m, k, n, grid_size=None, in0_block_w=None):
         return None
 
 
-def l2_norm_ttnn(x, dim=-1, eps=1e-6):
+def l2_norm_ttnn(x, dim=-1, eps=L2_NORM_EPS):
     """L2 norm along dim. Last dim: fused rms_norm path (~3 fewer kernels)."""
     # L1 for T<=512; DRAM otherwise
     T = x.shape[1] if len(x.shape) >= 3 else x.shape[0]
@@ -325,7 +332,7 @@ def recurrent_delta_rule_step_ttnn(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=True,
+        packer_l1_acc=PACKER_L1_ACC,
     )
 
     read_query_prog_cfg = None
@@ -426,12 +433,18 @@ def recurrent_gated_delta_rule_decode_ttnn(
 
     # Ensure state is ready
     h = initial_state
+    target_dtype = ttnn.float32 if high_precision else ttnn.bfloat16
+
     if h is None:
         h = ttnn.zeros(
-            [B, H, K, V], device=device, dtype=ttnn.float32 if high_precision else ttnn.bfloat16, memory_config=None
+            [B, H, K, V],
+            device=device,
+            dtype=target_dtype,
+            memory_config=None,
         )
-    elif high_precision and h.dtype != ttnn.float32:
-        h = ttnn.typecast(h, ttnn.float32)
+    elif h.dtype != target_dtype:
+        # TEN-53: match state dtype to recurrence arithmetic.
+        h = ttnn.typecast(h, target_dtype)
 
     # Decode opt: keep [B,H,K,V] state in L1 (~0.8MB fp32 at B=1).
     h = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
@@ -440,7 +453,7 @@ def recurrent_gated_delta_rule_decode_ttnn(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=True,
+        packer_l1_acc=PACKER_L1_ACC,
     )
 
     read_query_prog_cfg = None
@@ -475,6 +488,116 @@ def recurrent_gated_delta_rule_decode_ttnn(
 
     # Reshape output to [B, 1, H, V]
     o = ttnn.reshape(o_t, [B, 1, H, V], memory_config=_L1)
+
+    return o, h
+
+
+def recurrent_gated_delta_rule_decode_reordered_ttnn(
+    q,
+    k,
+    v,
+    beta,
+    g,
+    scale=None,
+    initial_state=None,
+    device=None,
+    high_precision=False,
+):
+    """T=1 decode with one read and one in-place write of the state.
+
+    Same result as recurrent_gated_delta_rule_decode_ttnn, reordered so the output comes from the old state:
+        delta = v - decay * (k @ h)
+        o     = decay * (q @ h) + beta * (q . k) * delta
+        h     = decay * h + beta * k^T delta
+    q, k [B,1,H,K], v [B,1,H,V], beta, g [B,1,H]. Returns o [B,1,H,V] and the state [B,H,K,V], updated in place.
+    """
+    B = q.shape[0]
+    H = q.shape[2]
+    K = q.shape[3]
+    V = v.shape[3]
+    _L1 = ttnn.L1_MEMORY_CONFIG
+
+    if high_precision:
+        q = ttnn.typecast(q, ttnn.float32)
+        k = ttnn.typecast(k, ttnn.float32)
+        v = ttnn.typecast(v, ttnn.float32)
+        beta = ttnn.typecast(beta, ttnn.float32)
+        g = ttnn.typecast(g, ttnn.float32)
+
+    q = l2_norm_ttnn(q, dim=-1)
+    k = l2_norm_ttnn(k, dim=-1)
+    if scale is None:
+        scale = K**-0.5
+    q = ttnn.multiply(q, scale, memory_config=_L1)
+
+    # Per-(user, head) vectors stay in the dense [B, 1, H, *] layout, where H shares tile rows; only the matmul
+    # operands move to the matmul layout [B, H, rows, *], which takes a whole tile per (user, head).
+    beta_col = ttnn.reshape(beta, [B, 1, H, 1], memory_config=_L1)
+    g_exp = ttnn.exp(g, memory_config=_L1)
+    decay_col = ttnn.reshape(g_exp, [B, 1, H, 1], memory_config=_L1)
+    decay = ttnn.reshape(g_exp, [B, H, 1, 1], memory_config=_L1)
+    kq = ttnn.transpose(ttnn.concat([k, q], dim=1, memory_config=_L1), 1, 2, memory_config=_L1)
+
+    h = initial_state
+    target_dtype = ttnn.float32 if high_precision else ttnn.bfloat16
+
+    if h is None:
+        h = ttnn.zeros(
+            [B, H, K, V],
+            device=device,
+            dtype=target_dtype,
+            memory_config=_L1,
+        )
+    elif h.dtype != target_dtype:
+        # TEN-53: prevent mixed-dtype ternary recurrence operations.
+        h = ttnn.typecast(h, target_dtype)
+    h = ttnn.to_memory_config(h, _L1)
+
+    compute_cfg = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=PACKER_L1_ACC,
+    )
+    read_prog_cfg = None
+    if device is not None:
+        try:
+            read_prog_cfg = _recurrent_read_query_program_config(device, K, V)
+        except Exception:
+            pass
+
+    kq_h = ttnn.matmul(kq, h, memory_config=_L1, program_config=read_prog_cfg, compute_kernel_config=compute_cfg)
+    ttnn.deallocate(kq)
+    # Back to the dense layout once; k @ h and q @ h then split along an outer dim, which is a cheap slice
+    # (splitting tile rows would untilize and retilize).
+    kq_h_dense = ttnn.transpose(kq_h, 1, 2, memory_config=_L1)
+    ttnn.deallocate(kq_h)
+    kh = ttnn.slice(kq_h_dense, (0, 0, 0, 0), (B, 1, H, V), memory_config=_L1)
+    qh = ttnn.slice(kq_h_dense, (0, 1, 0, 0), (B, 2, H, V), memory_config=_L1)
+    ttnn.deallocate(kq_h_dense)
+
+    delta = ttnn.addcmul(v, kh, decay_col, value=-1.0, memory_config=_L1)
+    ttnn.deallocate(kh)
+    bdelta = ttnn.multiply(delta, beta_col, memory_config=_L1)
+    ttnn.deallocate(delta)
+    qk_prod = ttnn.multiply(q, k, memory_config=_L1)
+    qk = ttnn.sum(qk_prod, dim=-1, keepdim=True, memory_config=_L1)
+    ttnn.deallocate(qk_prod)
+    qh_decay = ttnn.multiply(qh, decay_col, memory_config=_L1)
+    ttnn.deallocate(qh)
+    o = ttnn.addcmul(qh_decay, bdelta, qk, memory_config=_L1)
+    ttnn.deallocate(qh_decay)
+    ttnn.deallocate(qk)
+
+    # transpose + transpose_a (~21 us at 32 users per row) is cheaper than a permute to the k column (~39 us).
+    k_row = ttnn.transpose(k, 1, 2, memory_config=_L1)
+    bdelta_row = ttnn.transpose(bdelta, 1, 2, memory_config=_L1)
+    ttnn.deallocate(bdelta)
+    outer = ttnn.matmul(k_row, bdelta_row, transpose_a=True, memory_config=_L1, compute_kernel_config=compute_cfg)
+    ttnn.deallocate(k_row)
+    ttnn.deallocate(bdelta_row)
+    ttnn.addcmul(outer, h, decay, output_tensor=h)
+    ttnn.deallocate(outer)
 
     return o, h
 

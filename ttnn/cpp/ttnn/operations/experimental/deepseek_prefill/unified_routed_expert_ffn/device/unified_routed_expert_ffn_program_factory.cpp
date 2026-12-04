@@ -68,6 +68,12 @@ constexpr uint32_t CB_X_RM = tt::CBIndex::c_16;
 constexpr uint32_t CB_GATE_BIAS = tt::CBIndex::c_17;
 constexpr uint32_t CB_UP_BIAS = tt::CBIndex::c_18;
 constexpr uint32_t CB_DOWN_BIAS = tt::CBIndex::c_19;
+// Math fidelity of the expert matmuls: the caller's compute_kernel_config if given, else LoFi (DeepSeek's choice).
+// Only the fidelity is taken from the config; the dst-accumulator mode stays kFp32DestAccEn (it also sizes DST).
+MathFidelity expert_math_fidelity(const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
+    return compute_kernel_config.has_value() ? compute_kernel_config->math_fidelity : MathFidelity::LoFi;
+}
+
 }  // namespace
 
 UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnProgramFactory::create(
@@ -84,9 +90,22 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     // than one expert's region. K still comes from x's last dim (emb).
     const uint32_t M_tiles_full = op.m_tiles;
     const uint32_t K_gate_tiles = x_shape[-1] / TILE;            // = N_gate K = emb / TILE
-    const uint32_t N_gate_tiles_full = gate_shape[-1] / TILE;    // = hidden / TILE
     const uint32_t K_down_tiles = down_shape[-2] / TILE;         // = hidden / TILE
+    const uint32_t N_gate_tiles_full = K_down_tiles;             // = hidden / TILE (one expert, packed or not)
     const uint32_t N_down_tiles_full = down_shape[-1] / TILE;    // = emb / TILE
+
+    // Weight tile addressing (kernel defines): gate/up tile (row, col) of this expert is page
+    // row * W_GU_ROW_STRIDE + W_GU_COL_OFFSET + col, down tile (row, col) is page W_DOWN_PAGE_OFFSET + row * N + col.
+    // Unpacked: the tensor's own width, no offsets. Packed (validated in the device op): gate/up rows span all
+    // P experts, this expert's columns start at slot * hidden, its down block at slot * hidden * emb.
+    const uint32_t slot = op.packed_weights_slot.value_or(0);
+    const uint32_t w_gu_row_stride = gate_shape[-1] / TILE;
+    const uint32_t w_gu_col_offset = slot * N_gate_tiles_full;
+    const uint32_t w_down_page_offset = slot * K_down_tiles * N_down_tiles_full;
+    const std::map<std::string, std::string> weight_defines{
+        {"W_GU_ROW_STRIDE", std::to_string(w_gu_row_stride)},
+        {"W_GU_COL_OFFSET", std::to_string(w_gu_col_offset)},
+        {"W_DOWN_PAGE_OFFSET", std::to_string(w_down_page_offset)}};
 
     // Blackhole compute grid is 13x10 worker cores; we use the bottom-left
     // 11x8 = 88 to leave headroom for dispatch and to give per_core_M /
@@ -373,7 +392,32 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     const uint32_t d_in0_subblock_num_tiles = d_out_subblock_h * in0_block_w_d;
     const uint32_t d_in1_block_num_tiles = in0_block_w_d * per_core_N_d;
     const uint32_t d_in1_block_w = per_core_N_d;
-    const uint32_t d_num_blocks = K_down_tiles_padded / in0_block_w_d;
+    // Down K-blocks: only those holding real down-K tiles. When the gate N padding spans a whole block (e.g.
+    // intermediate 640 = 20 tiles over 11 columns of 2), that block is skipped: its column's activated tiles are pure
+    // padding. The partial last block (if any) is tail-skipped by the compute. With no block of padding left, the
+    // readers never zero-fill padding weight tiles (down_k_tail_skip), which costs ~20 us per gate/up K-block.
+    const uint32_t d_num_blocks = (K_down_tiles + in0_block_w_d - 1) / in0_block_w_d;
+    const uint32_t K_down_tiles_loop = d_num_blocks * in0_block_w_d;
+    // Invariant: the down K-loop holds fewer than one block of padding, so the compute's last block reduces exactly
+    // the real K-tiles left (d_last_block_w in 1..in0_block_w_d) and no padding K-tile, weight or activated, is ever
+    // consumed. down_k_tail_skip is therefore always true and the kernels' padding zero-fills are never compiled in.
+    TT_FATAL(
+        K_down_tiles > 0 && K_down_tiles_loop - K_down_tiles < in0_block_w_d,
+        "down K-loop ({} tiles) must hold fewer than one block ({}) of padding past the {} real down-K tiles",
+        K_down_tiles_loop,
+        in0_block_w_d,
+        K_down_tiles);
+    // Invariant: down K-block kb is exactly the activated output of gate/up column kb (its per_core_N_gu tiles, which
+    // column kb multicasts), and every K-block has such a column; columns kb >= d_num_blocks hold only gate N padding
+    // and their activated tiles are dropped by the reader.
+    TT_FATAL(
+        in0_block_w_d == per_core_N_gu && d_num_blocks <= GRID_X,
+        "down K-block width ({}) must equal the gate/up columns' width ({}) and the {} down K-blocks must fit the {} "
+        "gate/up columns",
+        in0_block_w_d,
+        per_core_N_gu,
+        d_num_blocks,
+        GRID_X);
     const uint32_t d_out_block_num_tiles = per_core_M * per_core_N_d;
 
     // -------------------------- compute grid ------------------------------
@@ -634,9 +678,9 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         // GRID_X — M-row mcast group size, used for both num_dests and the
         // NoC-table endpoint index.
         GRID_X,
-        // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
-        // padded to N_gate_padded so per-K-block sender = gx == kb holds.
-        K_down_tiles_padded,
+        // K_down_tiles_loop — phase-4 K-loop bound (d_num_blocks * in0_block_w_d).
+        // Per-K-block sender = gx == kb holds, as in0_block_w_d == per_core_N_gu.
+        K_down_tiles_loop,
         // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
         static_cast<uint32_t>(reader_reads_up),
         // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
@@ -673,7 +717,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     // bias tensor accessors (gate, up, down). The reader reads them at the
     // offset after start_args.next_compile_time_args_offset(). Only present when
     // fuse_bias — a distinct program (FUSE_BIAS define is in the cache key).
-    std::map<std::string, std::string> reader_defines{};
+    std::map<std::string, std::string> reader_defines = weight_defines;
     if (fuse_bias) {
         reader_ct_args.push_back(CB_GATE_BIAS);
         reader_ct_args.push_back(CB_UP_BIAS);
@@ -729,11 +773,11 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         in0_block_w_gu,                       // 21
         K_gate_tiles,                         // 22
         static_cast<uint32_t>(up_mode == 2),  // 23 writer_split_up
-        // down_k_tail_skip: when the compute tail-skips the last down block's
-        // K padding, the down matmul never reduces the N-OOB hidden columns, so
-        // the writer's `up` read can skip zero-filling them. Must match the
-        // reader's identically-derived constexpr.
-        static_cast<uint32_t>((K_down_tiles_padded - K_down_tiles) < in0_block_w_d),  // 24 down_k_tail_skip
+        // down_k_tail_skip: the compute tail-skips the last down block's K
+        // padding, so the down matmul never reduces the N-OOB hidden columns and
+        // the writer's `up` read skips zero-filling them. Always 1 (the
+        // K-loop invariant above); the writer static_asserts it.
+        static_cast<uint32_t>((K_down_tiles_loop - K_down_tiles) < in0_block_w_d),  // 24 down_k_tail_skip
     };
     // Accessor compile-arg stream order MUST match the writer kernel:
     // out, then start (direct-write), then up (UP_SPLIT).
@@ -747,7 +791,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/dataflow/"
         "unified_routed_expert_ffn_writer.cpp",
         core_range_set,
-        tt::tt_metal::WriterDataMovementConfig(writer_ct_args));
+        tt::tt_metal::WriterDataMovementConfig(writer_ct_args, weight_defines));
 
     // Compute kernel compile-time args: positional + named CB ids.
     std::vector<uint32_t> compute_ct_args = {
@@ -851,7 +895,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         "fused_swiglu.cpp",
         core_range_set,
         tt::tt_metal::ComputeConfig{
-            .math_fidelity = MathFidelity::LoFi,
+            .math_fidelity = expert_math_fidelity(op.compute_kernel_config),
             .fp32_dest_acc_en = kFp32DestAccEn,
             .math_approx_mode = false,
             .compile_args = compute_ct_args,
